@@ -666,8 +666,16 @@ class ArchiveHandler(BaseHTTPRequestHandler):
             except OSError:
                 pass
         except (BrokenPipeError, ConnectionResetError,
-                ConnectionAbortedError, OSError):
+                ConnectionAbortedError):
             # Slow/closed client or a socket failure mid-stream.
+            self.close_connection = True
+        except OSError as exc:
+            # Connection resets are handled above; any other OSError while
+            # streaming (e.g. a missing backing file) is a storage fault and
+            # must be logged rather than silently truncating the export.
+            sys.stderr.write(
+                f"[bson-archive] export stream fault at v{snap.version}: "
+                f"{type(exc).__name__}: {exc}\n")
             self.close_connection = True
         except Exception as exc:  # noqa: BLE001 - headers already sent
             sys.stderr.write(
@@ -757,6 +765,8 @@ def main() -> int:
         max_doc_bytes=config.MAX_DOC_BYTES,
         max_depth=config.MAX_DEPTH,
         compact_every=config.COMPACT_EVERY,
+        compact_step_bytes=config.COMPACT_STEP_BYTES,
+        compact_small_file_bytes=config.COMPACT_SMALL_FILE_BYTES,
     )
     store.start()
 

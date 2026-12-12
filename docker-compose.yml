@@ -18,6 +18,11 @@ services:
       MAX_DEPTH: "${MAX_DEPTH:-64}"
       COMPACT_EVERY: "${COMPACT_EVERY:-24}"
       MAINT_INTERVAL_SECONDS: "${MAINT_INTERVAL_SECONDS:-2}"
+      # Max payload bytes written by one background compaction step / one
+      # drain chunk (the task ceiling is 4 MiB per single compaction write).
+      COMPACT_STEP_MIB: "${COMPACT_STEP_MIB:-4}"
+      # Segment files at or below this size are merged opportunistically.
+      COMPACT_SMALL_FILE_BYTES: "${COMPACT_SMALL_FILE_BYTES:-262144}"
     volumes:
       # Persistent .bson archive volume; survives container recreation.
       - bson-archive-data:/data

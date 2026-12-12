@@ -29,8 +29,10 @@ curl -s http://localhost:8080/api/v1/info
 | `LISTEN_PORTS` / `PORT` | `8080` | 监听端口（逗号分隔可多端口） |
 | `MAX_DOC_BYTES` | `16777216` | 单文档声明/实际长度上限（16 MiB） |
 | `MAX_DEPTH` | `64` | 子文档嵌套深度上限（顶层为 0） |
-| `COMPACT_EVERY` | `24` | 每多少个提交版本触发一次后台压实 |
+| `COMPACT_EVERY` | `24` | 每多少个提交版本触发一次后台压实步骤 |
 | `MAINT_INTERVAL_SECONDS` | `2` | 维护/GC 线程轮询间隔 |
+| `COMPACT_STEP_MIB` / `COMPACT_STEP_BYTES` | `4` | 单次后台压实步骤（及手动排空的每个分块）最多写出的载荷字节，默认 4 MiB |
+| `COMPACT_SMALL_FILE_BYTES` | `262144` | 不超过该尺寸的 `segments/v*.bson` 视为小增量段，可在一个有界步骤内合并 |
 
 本地直接运行（无需 Docker，Python ≥ 3.11）：
 
@@ -69,7 +71,7 @@ DATA_DIR=./.data LISTEN_PORTS=8080 python3 -m bsonarchive.server
 | --- | --- | --- |
 | GET | `/healthz` | 存活探针（含当前版号） |
 | GET | `/api/v1/info` | 限制、允许类型码、单号约定、端点清单 |
-| GET | `/api/v1/stats` | `version`、`documents`、`live_bytes`、`volume_bytes`、压实/钉选状态与预算判定 |
+| GET | `/api/v1/stats` | `version`、`documents`、`live_bytes`、`volume_bytes`、压实/钉选状态、累计与单次最大压实写出字节（`compaction.write_bytes_total` / `write_bytes_max` 及顶层 `compaction_write_bytes_total` / `..._max` 等别名）与两套盘占预算判定 |
 | POST/PUT | `/api/v1/bson` | 原始 BSON 流整批上传（也接受 `/upload`、`/write`、`/import` 等别名；JSON base64 信封见下） |
 | GET | `/api/v1/export[.bson]` | 流式导出锁定起始版的全部文档原始字节；`?version=N` 尝试导出指定版（已压实回收则 409） |
 | GET | `/api/v1/documents` | 文档清单（`_id`、字节数、所在段文件） |
@@ -153,35 +155,57 @@ curl -X POST http://localhost:8080/api/v1/delete \
 
 ```
 /data
-├── tmp/                 # 上传落盘暂存 / 删除重写暂存 / 压实临时文件（原子 rename）
+├── tmp/                 # 上传落盘暂存 / 删除重写暂存 / 压实分块临时文件（原子 rename；重启清空）
 ├── segments/vNNNNNNNNNN.bson   # 每个提交版本的不可变增量段（写入的获胜文档原始字节）
-├── compact/cGGGGGGGGGG.bson    # 压实后的全量活态文件（每 _id 一份最新原文字节）
+├── compact/cGGGGGGGGGG.bson    # 后台有界合并块（单个 ≤ COMPACT_STEP_BYTES 的写出单元）
+├── compact/cGGGGGGGGGG-NNNN.bson # 手动排空（POST /compact）全量代的多个有界分块
 └── meta/
     ├── vNNNNNNNNNN.json # 版本提交记录 = 单号回执（ticket/sha256/entries/结果）
-    └── cGGGGGGGGGG.json # 压实清单（generation/version/entries/live_bytes）
+    └── cGGGGGGGGGG.json # 压实清单（generation/kind=merge|drain/version/entries/v 版本栅栏/units/written_bytes）
 ```
 
 1. **写入持久化**：请求体先以 64 KiB 块流式落 `tmp/` 并算 SHA-256；
    解析校验通过后，在状态锁内分配递增版号，`rename` 为 `segments/vN.bson`，
    fsync 文件与目录，再原子写 `meta/vN.json` 并 fsync，最后更新内存索引。
    响应在所有 fsync 之后发出 → 已回执态在 `kill -9`/掉电后不丢。
-2. **重启恢复**：取最新压实清单为基线，再按版本号重放其后的 `vN.json`
-   条目重建 `_id -> Loc(file,offset,length)`；单号回执从全部 `vN.json`
-   加载；版号取最大提交号，**只增不复用**；清理 `tmp/` 残留。
+2. **重启恢复**：先按版本号重放全部 `vN.json` 重建 `_id -> Loc` 与每篇
+   文档的最新提交版本，再按 generation 顺序叠加全部压实清单（后台
+   `merge` 块与手动 `drain` 全量代）；每条压实条目带 `v`（复制时该文档的
+   提交版本），仅当 `v` 不旧于提交日志视图时才覆盖，因此压实期间被更新
+   提交超越的块不会把已回执内容回退。单号回执从全部 `vN.json` 加载；版号
+   取最大提交号，**只增不复用**；清空 `tmp/`，并删除没有任何清单引用的
+   `segments/v*.bson`、`compact/c*.bson` 半成品。
 3. **导出钉版本**：导出开始时在锁内复制当前索引（或重放指定版），得到
    排序的 `(_id, Loc)` 列表，并对所有引用的不可变数据文件加引用计数钉。
    响应头 `X-Export-Version` 即锁定版；正文按 `Content-Length` 分块流式
-   写出。并发写只新增版本段、改内存索引；压实只切换索引到新 compact 文件；
-   GC 跳过仍被钉选的文件。导出结束释放钉。因此慢导出期间写/删/压实不断流、
-   正文与起始版逐字节一致。
-4. **压实与盘占**：压实把当前全部活文档原文顺序写入 `compact/cG.bson`，
-   写清单后在锁内切换索引，并重放压实期间到达的尾部提交；随后 GC 删除
-   索引不可达且无钉的 `segments/v*.bson` 与旧 `compact/c*.bson`。
-   维护线程每 2 秒做一次无锁可达性 GC，并在版数达到 `COMPACT_EVERY` 或
-   卷字节超过 `1.5×live + 2MiB` 时后台压实；`POST /compact` 可同步触发。
-   排空（含导出钉释放）后卷内数据 ≈ `live_bytes` 加小型 JSON 元数据，
-   满足 `volume_bytes ≤ 1.2 × live_bytes + 2 MiB`（`/stats` 的
-   `disk_budget.within_budget` 实时判定）。
+   写出。并发写只新增版本段、改内存索引；压实只切换索引到新块文件；
+   GC 与压实共用同一把可重入锁且跳过仍被钉选的文件。导出结束释放钉。
+   因此慢导出期间写/删/压实不断流、正文与起始版逐字节一致。
+4. **有界增量压实与盘占**：后台回收不再每 N 版重写全部活数据。维护线程
+   每个轮询周期（以及 `COMPACT_EVERY` 唤醒后）只执行**一个有界步骤**：
+   从当前索引按文件聚合，仅挑选 `segments/` 下「小增量段」（≤
+   `COMPACT_SMALL_FILE_BYTES`）或「含大量已失效字节的共享批段」
+   （垃圾占比 ≥ 50% 且其中活字节 ≤ 步长预算），把这些文件中**当前获胜**
+   的文档原文流式打包进一个 `compact/cG.bson`，单块载荷严格 ≤
+   `COMPACT_STEP_BYTES`（默认 4 MiB；超大单文档自成一块）。清单原子落盘
+   后才在锁内切换索引，并按 `v` 栅栏跳过写块期间被新提交超越的文档；
+   随后在同一把锁内 GC，删除索引不可达且无钉的源段/旧块。`compact/`
+   分层在后台不重复合并，因此每篇搅动字节在后台至多被复制一次，
+   32 MiB 活数据上 2000 篇 4 KiB 随机覆写（新提交 ≈ 8 MiB）时，
+   后台压实累计写出远低于 `10 × 新提交字节`，单次 ≤ 4 MiB；
+   无导出钉时卷字节全程满足 `volume_bytes ≤ 1.2 × live_bytes + 8 MiB`
+   （`/stats` 的 `disk_budget.within_background_budget` 与
+   `compaction.write_bytes_total/max` 实时报告；计数在重启后由压实清单
+   的 `written_bytes/units` 重建）。
+   手动 `POST /compact` 执行**排空**：把全部当前活文档按 ≤ 步长切成多个
+   分块写入一个 `kind=drain,full=true` 的新一代（每个分块同样 ≤ 4 MiB），
+   发布单一清单、切换索引、重放期间尾部提交并 GC；排空（含导出钉释放）后
+   卷内数据 ≈ `live_bytes` 加小型 JSON 元数据，满足更紧的
+   `volume_bytes ≤ 1.2 × live_bytes + 2 MiB`
+   （`disk_budget.within_budget` 实时判定）。压实中途 `kill -9`：
+   已回执提交的「数据 rename+fsync → 版本清单原子写+fsync → 响应」顺序
+   不变，未发布清单的块在重启时作为孤儿被清扫，`tmp/` 被清空，
+   已回执文档内容、单号回执与版号均不回退。
 5. **内存有界**：BSON 解析器使用固定小缓冲，绝不按声明长度预分配；
    长度前缀先与单文档上限/父文档边界校验；请求体与大批量不进内存；
    删除重写一次只持有一篇文档（≤ `MAX_DOC_BYTES`）；导出 64 KiB 分块。
@@ -232,6 +256,33 @@ python3 -I tools/selftest.py
 最近一次在最终代码上连续运行的结果：**`CHECKS: 133  FAILURES: 0 — ALL SELF-TESTS PASSED`**
 （含 3 轮 SIGKILL 重启、96 MB 流式内存、并发钉选一致性与盘占预算）。
 
+针对本次回收改进的独立 workload 校验（约 3–6 分钟，起真实子进程服务）：
+
+```bash
+python3 -I tools/verify_compaction.py     # 或 make verify-compact
+```
+
+它按任务口径执行：单次批写入 8000 篇 ~4 KiB 文档造出 ~32 MiB 活数据，
+再逐篇随机覆写 2000 篇 4 KiB 文档（新提交 ≈ 8 MiB），期间高频轮询
+`/stats` 与数据目录，断言：后台压实累计写出 ≤ 10 × 新提交字节、
+单个压实写出单元 ≤ 4 MiB、无导出时卷字节全程 ≤ 1.2×live + 8 MiB、
+`/stats` 累计/单次最大计数器正确；随后 `POST /compact` 排空并断言
+≤ 1.2×live + 2 MiB 且全部文档字节一致；最后做 6 轮写风暴中 SIGKILL
+重启与一次「64 KiB 分块排空中途强停」，校验版号/单号回执/文档内容不回退、
+`tmp/` 与无清单块在重启后被清扫。
+
+最近一次在最终代码上运行 `python3 -I tools/verify_compaction.py` 的结果：
+**`VERIFY CHECKS: 70  FAILURES: 0 — COMPACTION VERIFICATION PASSED`**。
+关键实测（本机 Python 3.11）：新提交 8,264,000 字节，后台压实累计写出
+8,264,000 字节（**1.00×**，上限 10×），最大单个压实写出单元 185,940 字节
+（上限 4 MiB，代码对每个写出单元硬封顶）；风暴期 `/stats` 与目录扫描的
+卷峰值 40.98 MiB，低于 `1.2×live(31.52 MiB) + 8 MiB = 45.83 MiB`；
+手动排空后卷 35,511,926 字节 ≤ `1.2×live + 2 MiB = 41,764,352`；
+6 轮 SIGKILL 风暴重启后版号恰为 1201、1200 篇覆写文档与全部回执逐字节/
+原样恢复；排空中途强停后重启导出与种子流逐字节一致、孤儿块即时清扫。
+同一最终代码上 `python3 -I tools/selftest.py` 仍为
+**`CHECKS: 133  FAILURES: 0 — ALL SELF-TESTS PASSED`**。
+
 ## 目录
 
 ```
@@ -242,7 +293,8 @@ bsonarchive/
   config.py    # 环境变量配置
 tools/
   make_samples.py  # 生成样本与 MANIFEST
-  selftest.py      # 端到端自测
+  selftest.py      # 端到端自测（133 项）
+  verify_compaction.py  # 32 MiB / 2000 覆写的有界压实 + 强停恢复 workload 校验
 samples/           # 嵌套有效样本 + 畸形样本 + MANIFEST
 Dockerfile  docker-compose.yml  .dockerignore
 ```

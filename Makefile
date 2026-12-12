@@ -1,4 +1,4 @@
-.PHONY: help up build down logs samples test run-local clean
+.PHONY: help up build down logs samples test verify-compact run-local clean
 
 PYTHON ?= python3
 PORT ?= 8080
@@ -26,6 +26,9 @@ samples: ## (Re)generate nested + malformed BSON samples
 
 test: samples ## Run the full standard-library end-to-end self-test
 	$(PYTHON) -I tools/selftest.py
+
+verify-compact: ## Run the 32 MiB / 2000-overwrite bounded-compaction workload verifier
+	$(PYTHON) -I tools/verify_compaction.py
 
 run-local: ## Run the service directly with the system Python (no Docker)
 	DATA_DIR=$(DATA_DIR) LISTEN_PORTS=$(PORT) $(PYTHON) -m bsonarchive.server
